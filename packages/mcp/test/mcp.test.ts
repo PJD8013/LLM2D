@@ -224,4 +224,57 @@ describe('llm2d MCP server', () => {
     expect(built.text).toMatch(/tail: mesh \d+v -> tail1, tail2/);
     expect(built.text).toMatch(/bend test: .*(clean|0 error)/);
   });
+
+  it('splits a painted picture by bones and gives rig.json the skeleton', { timeout: 60_000 }, async () => {
+    // No outlines, one skin colour: an arm hanging against a torso, with brush noise.
+    const w = 240;
+    const h = 260;
+    const img = createImage(w, h);
+    let seed = 3;
+    const noise = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff - 0.5) * 20;
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const torso = Math.abs(x + 0.5 - 130) <= 40 && y >= 40 && y <= 230;
+        const ax = Math.max(0, Math.min(1, (y + 0.5 - 50) / 150));
+        const arm = Math.hypot(x + 0.5 - (84 - 20 * ax), y + 0.5 - (50 + 150 * ax)) <= 13;
+        const c = torso || arm ? [80 + noise(), 58 + noise(), 48 + noise()] : [255, 255, 255];
+        img.data.set([...c.map((v) => Math.max(0, Math.min(255, Math.round(v)))), 255], (y * w + x) * 4);
+      }
+    const work = mkdtempSync(join(tmpdir(), 'llm2d-painted-'));
+    writeFileSync(join(work, 'painted.png'), encodePng(img));
+    const painted = join(work, 'painted');
+    const created = await call('create_project', { dir: painted, art: join(work, 'painted.png'), kind: 'character', image: false });
+    expect(created.text).toContain('no outlines found');
+    expect(created.text).toContain('split by bones');
+
+    const bones = [
+      { name: 'hip', from: [130, 225], to: [130, 200] },
+      { name: 'torso', parent: 'hip', from: [130, 200], to: [130, 45] },
+      { name: 'upper_arm', parent: 'torso', from: [86, 52], to: [74, 125] },
+      { name: 'forearm', parent: 'upper_arm', from: [74, 125], to: [64, 200] },
+    ];
+    const split = await call('split_art', {
+      dir: painted,
+      bones,
+      parts: [
+        { name: 'arm', bones: ['upper_arm', 'forearm'] },
+        { name: 'body', bones: ['hip', 'torso'] },
+      ],
+      image: false,
+    });
+    expect(split.isError, split.text).toBeFalsy();
+    expect(split.text).toContain('Restacked layers match the picture exactly');
+    expect(split.text).toMatch(/arm: \d+ px .* bones upper_arm forearm/);
+    expect(split.text).toContain('rig.json now has these bones');
+    const spec = JSON.parse((await call('get_rig_spec', { dir: painted })).text);
+    expect(spec.bones.map((b: { name: string }) => b.name)).toEqual(['hip', 'torso', 'upper_arm', 'forearm']);
+    expect(spec.parts).toEqual({ arm: { bones: ['upper_arm', 'forearm'] }, body: { bones: ['hip', 'torso'] } });
+    // The arm layer holds the arm, not the side of the torso it touches.
+    const psd = readPsd(readFileSync(join(painted, 'source', 'painted.psd')));
+    const arm = psd.layers.find((l) => l.name === 'arm')!;
+    expect(arm.x + arm.image.width).toBeLessThan(105);
+    const built = await call('build_rig', { dir: painted, bend_sheet: false });
+    expect(built.isError, built.text).toBeFalsy();
+    expect(built.text).toMatch(/arm: mesh \d+v -> upper_arm, forearm/);
+  });
 });

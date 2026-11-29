@@ -19,6 +19,7 @@ export const INSTRUCTIONS = `LLM2D rigs and animates 2D art for slot games (char
 Workflow
 1. create_project(dir, art = a layered PSD). Look at the inspect image: layer boxes over the art and a pixel grid labelled in art pixels.
    Only a flat picture (PNG/JPEG/WebP)? create_project returns it cut into numbered colour regions. Call split_art with the body parts back to front, each listing its region numbers (outlines and small details inside a part go with it automatically). Check the layer sheet: magenta marks areas rebuilt behind front parts. Then continue with step 2 on the layered result.
+   A painted picture (no outlines, parts of one colour touching, like an arm against the body)? Give split_art "bones" (joints in art pixels, read off the grid, the same as for rig.json) and each part its bones; add a bone through wide areas such as a skirt, cape or collar, and pin clear colour areas with regions if needed. Check the part map, fix, split again; rig.json gets the bones.
 2. set_rig_spec: place bones by joint in art pixels ("from" = pivot, "to" = tip). Use "chains" for tails, hair, scarves, ears (only the root point is needed; bones follow the middle of the shape). In "parts", give each layer the bones that move it: one bone = rigid, several = a bending mesh with automatic weights. The reply overlays your bones on the art; check every pivot sits on the joint before building.
 3. build_rig: read the bend test. Fix errors (move joints, add a bone, lower "spacing" or raise "softness" for that part) before animating.
 4. describe_skeleton: bone names, setup angles, slots and attachments.
@@ -182,14 +183,15 @@ export function createServer() {
     `${seg.outline ? `, outlines about ${seg.outline.width.toFixed(1)} px (they go to the part in front)` : ', no outlines found'}.\n` +
     `Regions (id, mean colour, size, a point inside, neighbours):\n${regionTable(seg)}`;
 
-  const splitText = (r: SplitReport) =>
+  const splitText = (r: SplitReport, bonesOf: Record<string, string[] | undefined> = {}) =>
     `Rebuild radius ${r.fill} px, overlap ${r.overlap} px. Restacked layers ${r.difference === 0 ? 'match the picture exactly' : `differ from the picture by up to ${r.difference}`}.\n` +
     `Layers (back to front):\n` +
     r.parts
       .map(
         (p) =>
           `  ${p.name}: ${p.pixels} px${p.filled ? ` + ${p.filled} rebuilt` : ''}${p.box ? ` at x=${p.box.x} y=${p.box.y} ${p.box.width}x${p.box.height}` : ''}` +
-          ` regions ${p.regions.join(' ') || '-'}${p.auto.length ? ` (+ joined ${p.auto.join(' ')})` : ''}`,
+          (p.regions.length || !bonesOf[p.name]?.length ? ` regions ${p.regions.join(' ') || '-'}${p.auto.length ? ` (+ joined ${p.auto.join(' ')})` : ''}` : '') +
+          (bonesOf[p.name]?.length ? ` bones ${bonesOf[p.name]!.join(' ')}` : ''),
       )
       .join('\n') +
     (r.removed.length ? `\nRemoved regions: ${r.removed.join(' ')}` : '') +
@@ -234,7 +236,10 @@ export function createServer() {
           text(
             `${head}\n${regionsText(picture.segmentation, picture.background.note)}\n\n` +
               'Next: split_art with the parts back to front (like PSD layers bottom to top), each listing region ids from the image. ' +
-              'Small details inside a part (buttons, highlights, stripes) join it automatically. If regions run across two parts, call segment_art with a higher detail, or cut with a polygon.',
+              'Small details inside a part (buttons, highlights, stripes) join it automatically. If regions run across two parts, call segment_art with a higher detail, or cut with a polygon.' +
+              (picture.segmentation.outline
+                ? ''
+                : ' No outlines: if parts of one colour touch (a painted arm against the body), split by bones instead: read the joints off the grid, pass them as split_art "bones" and give each part its bones (regions can still pin clear areas such as cloth).'),
           ),
         ];
         if (a.image) out.push(image(await exclusive(() => regionsImage(picture.image, picture.segmentation))));
@@ -277,9 +282,10 @@ export function createServer() {
       title: 'Split flat picture into layers',
       description:
         'Turns the flat picture into layered art, one layer per part, and writes it as the project PSD (then set_rig_spec / build_rig work as for any PSD). ' +
-        'List parts back to front. Each part takes regions (ids from create_project / segment_art, or [x, y] points inside them), and/or a polygon (everything inside it), and/or strokes (a polygon around a feature drawn on a surface, e.g. a mouth: takes everything inside except the surrounding colour). ' +
-        'Outlines between parts go to the front one. Where a part is covered by parts in front of it, it is rebuilt underneath (shape closed, own colours, outline continued), so it can move. ' +
-        'Returns a sheet of the layers (magenta = rebuilt pixels) and the inspect image for placing bones.',
+        'List parts back to front. Each part takes regions (ids from create_project / segment_art, or [x, y] points inside them), and/or a polygon (everything inside it), and/or strokes (a polygon around a feature drawn on a surface, e.g. a mouth: takes everything inside except the surrounding colour), and/or bones. ' +
+        'Painted pictures (no outlines; an arm the same colour as the body it touches): give "bones" (joints in art pixels, as in rig.json) and list each part\'s bones; pixels that no region or polygon gives out go to the part whose bones reach them first, with borders following colour edges. ' +
+        'Outlines between parts go to the front one. Where a part is covered by parts in front of it, it is rebuilt underneath (shape closed, own colours, outline continued; along its bones up to its joints), so it can move. ' +
+        'Returns a sheet (first a map of the picture coloured by part, then the layers; magenta = rebuilt pixels) and the inspect image for placing bones.',
       input: {
         dir: dirArg,
         parts: z
@@ -290,6 +296,10 @@ export function createServer() {
               polygon: z.array(pt).optional().describe('Everything inside this polygon (art pixels) goes to the part.'),
               strokes: z.array(pt).optional().describe('Everything inside this polygon except the colour around it (mouths, eyebrows, whiskers).'),
               rest: z.boolean().optional().describe('Takes every region no other part lists.'),
+              bones: z
+                .array(z.string())
+                .optional()
+                .describe('Bones (names from "bones") this part grows from. A wide area such as a skirt, cape or collar needs a bone through it, or the bones of parts behind take it.'),
               fill: z.number().min(0).optional().describe('Rebuild radius under front parts (px). Default 10% of the figure.'),
               overlap: z.number().min(0).optional().describe('How far the part reaches under front parts at shared edges (px).'),
             }),
@@ -297,6 +307,17 @@ export function createServer() {
           .min(1)
           .describe('Back to front.'),
         remove: z.array(regionRef).optional().describe('Regions to delete (e.g. leftover background inside the figure).'),
+        bones: z
+          .array(
+            z.object({
+              name: z.string(),
+              parent: z.string().optional(),
+              from: pt.describe('Joint (art pixels).'),
+              to: pt.optional().describe('Tip (art pixels).'),
+            }),
+          )
+          .optional()
+          .describe('Skeleton for parts that list bones, in art pixels: the same bones as rig.json. Default: the bones already in rig.json.'),
         fill: z.number().min(0).optional().describe('Default rebuild radius (px).'),
         overlap: z.number().min(0).optional().describe('Default overlap (px).'),
         outline: z.boolean().optional().describe('Continue outlines along rebuilt edges. Default: when the art has outlines.'),
@@ -305,15 +326,29 @@ export function createServer() {
     },
     async (a) => {
       const project = new Project(a.dir);
+      const byBones = a.parts.some((p) => p.bones?.length);
+      const rig = await project.requireSpec();
+      const bones = a.bones ?? (byBones ? rig.bones : undefined);
       const result = await exclusive(() =>
-        project.split(decodeImage, { parts: a.parts, remove: a.remove, fill: a.fill, overlap: a.overlap, outline: a.outline }),
+        project.split(decodeImage, { parts: a.parts, remove: a.remove, fill: a.fill, overlap: a.overlap, outline: a.outline, ...(bones?.length ? { bones } : {}) }),
       );
+      // A rig.json without bones takes the split's skeleton, with each part on its bones.
+      let wroteRig = '';
+      if (byBones && bones?.length && !rig.bones.length) {
+        const parts: Record<string, { bone?: string; bones?: string[] }> = { ...(rig.parts ?? {}) };
+        for (const p of a.parts) if (p.bones?.length && !parts[p.name]) parts[p.name] = p.bones.length === 1 ? { bone: p.bones[0] } : { bones: p.bones };
+        await project.writeSpec({ ...rig, bones: bones.map((b) => ({ ...b })), parts });
+        wroteRig = ' rig.json now has these bones, with each part on its bones (helper bones that only steer the split, e.g. along a skirt, can be dropped from a part if the bend test complains).';
+      }
       const spec = await project.requireSpec();
       const out: Content[] = [
         text(
-          `Wrote ${result.psd} (${result.art.layers.length} layers) and split.json.\n${splitText(result.report)}\n\n` +
-            'Check the sheet: each layer should hold one part; magenta areas are guesses for what front parts hide. ' +
-            'Fix wrong groupings by moving region ids or adding polygons, then split_art again. Next: set_rig_spec (layer names are the part names).',
+          `Wrote ${result.psd} (${result.art.layers.length} layers) and split.json.${wroteRig}\n${splitText(result.report, Object.fromEntries(a.parts.map((p) => [p.name, p.bones])))}\n\n` +
+            'Check the sheet: the map shows which part each pixel went to; each layer should hold one part; magenta areas are guesses for what front parts hide. ' +
+            (byBones
+              ? 'Fix a wrong border by moving a joint, adding a bone through an area that went to the wrong part, pinning an area with regions or a polygon, or reordering parts (front parts keep what they cover), then split_art again. '
+              : 'Fix wrong groupings by moving region ids or adding polygons, then split_art again. ') +
+            (wroteRig ? 'Next: build_rig.' : 'Next: set_rig_spec (layer names are the part names).'),
         ),
       ];
       if (a.image) {
