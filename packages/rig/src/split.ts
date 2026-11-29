@@ -17,6 +17,7 @@
  *
  * Stacking the layers back gives the input picture exactly (checked: report.difference).
  */
+import { carveByBones, type CarvePart } from './carve.ts';
 import { alphaBounds, closeDisk, createImage, dilateDisk, distanceTransform, erodeDisk, growLabels, trimLayer, type Layer, type RGBAImage } from './image.ts';
 import type { LayeredArt } from './psd.ts';
 import { removeBackground, segmentArt, type Segmentation } from './segment.ts';
@@ -37,15 +38,33 @@ export interface SplitPart {
   strokes?: [number, number][];
   /** Takes every region no other part lists. */
   rest?: boolean;
+  /**
+   * Bones (names from the spec's `bones`) this part grows from: pixels that no region, polygon or
+   * strokes give out go to the part whose bones reach them first, with borders following colour
+   * edges. For painted pictures where parts share a colour (an arm against the body).
+   */
+  bones?: string[];
   /** Rebuild radius under parts in front (px). Default from the spec. 0 turns it off. */
   fill?: number;
   /** How far the part reaches under parts in front along shared edges (px). */
   overlap?: number;
 }
 
+/** A bone in picture pixels, as in rig.json (other fields are ignored). */
+export interface SplitBone {
+  name: string;
+  parent?: string;
+  /** The joint. */
+  from: [number, number];
+  /** The tip (direction and length). Without it the bone is a point. */
+  to?: [number, number];
+}
+
 export interface SplitSpec {
   /** Back to front (like PSD layers bottom to top). */
   parts: SplitPart[];
+  /** The skeleton, for parts that list `bones` (the same bones as the rig spec can be used). */
+  bones?: SplitBone[];
   /** Regions to delete (e.g. background left inside the figure). */
   remove?: RegionRef[];
   /** Default rebuild radius in px. Default: 10% of the figure's size. */
@@ -168,8 +187,10 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
     }
   }
   const rest = spec.parts.findIndex((p) => p.rest);
+  const byBones = spec.parts.some((p) => p.bones?.length);
   const unassigned = seg.regions.filter((r) => regionPart[r.id] < 0 && !removed.has(r.id)).map((r) => r.id);
-  if (unassigned.length) {
+  // With bones, regions nobody lists are carved up by them below.
+  if (unassigned.length && !byBones) {
     if (rest < 0)
       throw new Error(
         `Regions not in any part: ${unassigned.join(', ')}. Add them to parts, list them in "remove", or mark one part with "rest": true.`,
@@ -246,6 +267,9 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
       }
     }
   });
+
+  // Bone segments and thickness per part, for rebuilding what front parts hide along the bones.
+  const tubes = byBones ? carve(img, seg, spec, owner, pending, removed, rest, warnings) : null;
 
   // Outlines go to the part in front: front parts claim stroke pixels within a stroke width,
   // together with the anti-aliased fringe on the stroke's far side (left with a part behind, it
@@ -366,7 +390,21 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
     const o = part.overlap ?? defOverlap;
     const fill = new Uint8Array(n);
     fills.push(fill);
-    const win = pad(finalBoxes[i], Math.max(r, o, 0) + 3, w, h);
+    // A part with bones is rebuilt along them too (a thigh up to the hip under a skirt), so the
+    // window covers its bones.
+    const tube = r > 0 ? (tubes?.[i] ?? []) : [];
+    let box = finalBoxes[i];
+    if (box)
+      for (const t of tube) {
+        const x0 = Math.floor(Math.min(t.a[0], t.b[0]) - t.r);
+        const y0 = Math.floor(Math.min(t.a[1], t.b[1]) - t.r);
+        const x1 = Math.ceil(Math.max(t.a[0], t.b[0]) + t.r);
+        const y1 = Math.ceil(Math.max(t.a[1], t.b[1]) + t.r);
+        const nx = Math.min(box.x, x0);
+        const ny = Math.min(box.y, y0);
+        box = { x: nx, y: ny, w: Math.max(box.x + box.w, x1) - nx, h: Math.max(box.y + box.h, y1) - ny };
+      }
+    const win = pad(box, Math.max(r, o, 0) + 3, w, h);
     if (!win) {
       warnings.push(`part ${part.name} is empty`);
       reports.push({ name: part.name, pixels: 0, filled: 0, box: null, regions: listed[i].sort((a, b) => a - b), auto: auto[i].sort((a, b) => a - b) });
@@ -391,6 +429,18 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
       // Holes that parts in front cover completely (the glow behind a coin, a body behind a
       // shield) are rebuilt whatever their size.
       if (r > 0) fillCoveredHoles(grown, m, win, w, owner, i);
+      // Along the part's bones, as thick as the part: the hidden stretch of a limb.
+      for (const t of tube) {
+        const dx = t.b[0] - t.a[0];
+        const dy = t.b[1] - t.a[1];
+        const l2 = dx * dx + dy * dy;
+        forWin(win, w, (k, g) => {
+          const x = (g % w) + 0.5;
+          const y = Math.floor(g / w) + 0.5;
+          const u = l2 ? Math.max(0, Math.min(1, ((x - t.a[0]) * dx + (y - t.a[1]) * dy) / l2)) : 0;
+          if (Math.hypot(x - t.a[0] - dx * u, y - t.a[1] - dy * u) <= t.r) grown[k] = 1;
+        });
+      }
       forWin(win, w, (k, g) => {
         if (grown[k] && !m[k] && frontAt[g] > i) f[k] = 1;
       });
@@ -447,6 +497,89 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
     owner,
     fills,
   };
+}
+
+/**
+ * Gives the pixels no region, polygon or strokes gave out to the parts by their bones, then any
+ * left over (pieces no bone reaches) to the `rest` part or the nearest part.
+ */
+function carve(
+  img: RGBAImage,
+  seg: Segmentation,
+  spec: SplitSpec,
+  owner: Int16Array,
+  pending: Uint8Array,
+  removed: Set<number>,
+  rest: number,
+  warnings: string[],
+): { a: [number, number]; b: [number, number]; r: number }[][] {
+  const { width: w, height: h, data } = img;
+  const n = w * h;
+  const bones = new Map<string, SplitBone>();
+  for (const b of spec.bones ?? []) {
+    if (bones.has(b.name)) throw new Error(`Bone "${b.name}" is listed twice.`);
+    const pt = (p: unknown) => Array.isArray(p) && p.length === 2 && p.every((v) => typeof v === 'number' && Number.isFinite(v));
+    if (!pt(b.from) || (b.to !== undefined && !pt(b.to))) throw new Error(`Bone "${b.name}": "from" and "to" must be [x, y] picture pixels.`);
+    bones.set(b.name, b);
+  }
+  const partOf = new Map<string, number>();
+  spec.parts.forEach((p, i) => {
+    for (const name of p.bones ?? []) {
+      if (!bones.has(name)) throw new Error(`parts.${p.name}.bones: no bone "${name}" in "bones" (${[...bones.keys()].join(', ') || 'none given'}).`);
+      if (partOf.has(name) && partOf.get(name) !== i) throw new Error(`Bone "${name}" is in two parts (${spec.parts[partOf.get(name)!].name} and ${p.name}).`);
+      partOf.set(name, i);
+    }
+  });
+  const parts: CarvePart[] = spec.parts.map((p) => ({
+    name: p.name,
+    bones: (p.bones ?? []).map((name) => {
+      const b = bones.get(name)!;
+      return { a: b.from, b: b.to ?? b.from };
+    }),
+    joints: [],
+  }));
+  // Joints between parts: where a bone hangs from a bone of another part (through bones that
+  // belong to no part, such as an IK target's parent).
+  for (const b of bones.values()) {
+    const p = partOf.get(b.name);
+    if (p === undefined) continue;
+    const seen = new Set<string>();
+    let up = b.parent;
+    let q: number | undefined;
+    while (up && !seen.has(up)) {
+      seen.add(up);
+      q = partOf.get(up);
+      if (q !== undefined) break;
+      up = bones.get(up)?.parent;
+    }
+    if (q === undefined || q === p) continue;
+    parts[p].joints.push({ at: b.from, other: q });
+    parts[q].joints.push({ at: b.from, other: p });
+  }
+  const free = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!data[i * 4 + 3] || owner[i] >= 0 || pending[i]) continue;
+    const l = seg.labels[i] > 0 ? seg.labels[i] : seg.owner[i];
+    if (l > 0 && removed.has(l)) continue;
+    free[i] = 1;
+  }
+  const result = carveByBones(data, w, h, owner, free, parts, pending);
+  warnings.push(...result.warnings);
+  const tubes = parts.map((p, k) => p.bones.map(({ a, b }) => ({ a, b, r: result.radius[k] })));
+  // Pieces no bone reaches (a loose ornament): the rest part, or the nearest part.
+  const left: number[] = [];
+  for (let i = 0; i < n; i++) if (free[i] && owner[i] < 0) left.push(i);
+  if (!left.length) return tubes;
+  if (rest >= 0) {
+    for (const i of left) owner[i] = rest;
+    return tubes;
+  }
+  // Specks cut off by transparent pixels are reached across them.
+  const seeds = new Int32Array(n).fill(-1);
+  for (let i = 0; i < n; i++) if (owner[i] >= 0) seeds[i] = owner[i];
+  const got = growLabels(seeds, new Uint8Array(n).fill(1), w, h).label;
+  for (const i of left) owner[i] = got[i];
+  return tubes;
 }
 
 /**

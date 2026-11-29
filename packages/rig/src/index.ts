@@ -8,4 +8,5 @@ export { computeWeights, type BoneSegment, type WeightOptions } from './weights.
 export { bonesFromWorld, round, type WorldBone } from './bones.ts';
 export { buildRig, type RigSpec, type RigChain, type RigPart, type RigResult, type PartReport } from './build.ts';
 export { removeBackground, segmentArt, regionTable, type BackgroundOptions, type BackgroundResult, type Region, type RGB, type SegmentOptions, type Segmentation } from './segment.ts';
-export { splitArt, fillPolygon, parseColor, readPicture, type SplitFile, type RegionRef, type SplitPart, type SplitPartReport, type SplitReport, type SplitResult, type SplitSpec } from './split.ts';
+export { splitArt, fillPolygon, parseColor, readPicture, type SplitBone, type SplitFile, type RegionRef, type SplitPart, type SplitPartReport, type SplitReport, type SplitResult, type SplitSpec } from './split.ts';
+export { carveByBones, type CarvePart, type CarveResult } from './carve.ts';

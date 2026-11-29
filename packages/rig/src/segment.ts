@@ -9,6 +9,7 @@
  *    top to bottom and carry a label point, colour, size and neighbours.
  */
 import { dilateDisk, distanceTransform, erodeDisk, growLabels, type RGBAImage } from './image.ts';
+import { components } from './contour.ts';
 
 export type RGB = [number, number, number];
 
@@ -393,6 +394,7 @@ export function segmentArt(img: RGBAImage, options: SegmentOptions = {}): Segmen
       const width = area[c] / Math.max(1, perim[c] / 2);
       if (width <= maxLine && thick(c) <= maxLine) isLine[c] = 1;
     }
+
     // Anti-aliasing bands (a pixel or two wide, between two colours or along an outline) are
     // edges, not regions: when splitting they go to the part in front like outline pixels.
     // JPEG ringing makes halos 3-4 px wide whatever the stroke width.
@@ -425,6 +427,31 @@ export function segmentArt(img: RGBAImage, options: SegmentOptions = {}): Segmen
       const r = Math.max(2, maxLine / 2);
       const thick = dilateDisk(erodeDisk(dark, w, h, r), w, h, r);
       for (let i = 0; i < n; i++) if (dark[i] && !thick[i]) stroke[i] = 1;
+    }
+    // Painted pictures have no outlines: their dark areas (shading, dark skin or fur) and their
+    // thin shading bands pass the stroke and edge tests and would swallow most of the figure.
+    // Outlines and edges of line art stay well under half of it (about a fifth in the Kit
+    // sample), and its outlines are one connected network (Kit: 92% in one piece) where brush
+    // noise in a painting gives scattered specks.
+    let lineArea = 0;
+    const strokeMask = new Uint8Array(n);
+    let strokeArea = 0;
+    for (let i = 0; i < n; i++) {
+      if (stroke[i] || (comp[i] && isLine[comp[i]])) lineArea++;
+      if (stroke[i] || (comp[i] && isLine[comp[i]] === 1)) {
+        strokeMask[i] = 1;
+        strokeArea++;
+      }
+    }
+    const pieces = strokeArea > objCount * 0.02 ? components(strokeMask, w, h).list : [];
+    const scattered = pieces.length > 0 && pieces[0].size < strokeArea * 0.35;
+    if (options.maxLineWidth === undefined && (lineArea > objCount * 0.4 || scattered)) {
+      // No strokes; edge bands only as narrow as anti-aliasing (they were measured against the
+      // false stroke width).
+      const sliver = Math.max(4, size * 0.004);
+      for (let c = 1; c <= C; c++)
+        if (isLine[c] === 1 || (isLine[c] === 2 && area[c] / Math.max(1, perim[c] / 2) > sliver)) isLine[c] = 0;
+      stroke.fill(0);
     }
   }
 

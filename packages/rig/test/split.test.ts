@@ -213,6 +213,101 @@ describe('flat picture split', () => {
     expect(parseColor('#fa0')).toEqual([255, 170, 0]);
   });
 
+  it('cuts a painted figure by its bones where parts share one colour', () => {
+    // No outlines, brush noise, one skin colour: an arm against the torso, legs under a skirt,
+    // a head under a collar. Parts listed back to front; the body (torso, collar, skirt) in front.
+    const w = 300;
+    const h = 400;
+    const cap = (ax: number, ay: number, bx: number, by: number, r: number) => (x: number, y: number) => {
+      const dx = bx - ax;
+      const dy = by - ay;
+      const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)));
+      return Math.hypot(x - ax - dx * t, y - ay - dy * t) <= r;
+    };
+    const torso = (x: number, y: number) => Math.abs(x - 150) <= 40 && y >= 85 && y <= 225;
+    const collar = (x: number, y: number) => Math.abs(x - 150) <= 46 && y >= 78 && y <= 96;
+    const skirt = (x: number, y: number) => y >= 200 && y <= 285 && Math.abs(x - 150) <= 42 + (y - 200) * 0.25;
+    const arm = (x: number, y: number) => cap(103, 102, 82, 165, 14)(x, y) || cap(82, 165, 62, 228, 13)(x, y);
+    const legL = (x: number, y: number) => cap(130, 210, 127, 300, 16)(x, y) || cap(127, 300, 125, 380, 14)(x, y);
+    const legR = (x: number, y: number) => cap(170, 210, 173, 300, 16)(x, y) || cap(173, 300, 175, 380, 14)(x, y);
+    const head = (x: number, y: number) => Math.hypot(x - 150, y - 50) <= 30;
+    const body = (x: number, y: number) => torso(x, y) || collar(x, y) || skirt(x, y);
+    const SKIN: RGB = [72, 52, 44];
+    let seed = 7;
+    const noise = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff - 0.5) * 24;
+    const img = createImage(w, h);
+    const truth = new Int16Array(w * h).fill(-1);
+    const order = [arm, legL, legR, head, body];
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const px = x + 0.5;
+        const py = y + 0.5;
+        let part = -1;
+        order.forEach((f, k) => {
+          if (f(px, py)) part = k;
+        });
+        const i = (y * w + x) * 4;
+        if (part < 0) {
+          img.data.set([255, 255, 255, 255], i);
+          continue;
+        }
+        truth[y * w + x] = part;
+        const base: RGB = collar(px, py) ? [205, 160, 60] : skirt(px, py) ? [232, 220, 196] : SKIN;
+        // Soft shading across each limb, as painted.
+        const shade = Math.sin(px * 0.09) * 10 + Math.cos(py * 0.07) * 8;
+        const n = noise();
+        img.data.set([...base.map((c) => Math.max(0, Math.min(255, Math.round(c + shade + n)))), 255], i);
+      }
+    const spec: SplitFile = {
+      bones: [
+        { name: 'hip', from: [150, 225], to: [150, 205] },
+        { name: 'spine', parent: 'hip', from: [150, 205], to: [150, 92] },
+        { name: 'collar', parent: 'spine', from: [108, 87], to: [192, 87] },
+        { name: 'skirt', parent: 'hip', from: [150, 210], to: [150, 280] },
+        { name: 'skirt_l', parent: 'hip', from: [125, 210], to: [112, 280] },
+        { name: 'skirt_r', parent: 'hip', from: [175, 210], to: [188, 280] },
+        { name: 'head', parent: 'spine', from: [150, 82], to: [150, 24] },
+        { name: 'upper_arm', parent: 'spine', from: [103, 102], to: [82, 165] },
+        { name: 'forearm', parent: 'upper_arm', from: [82, 165], to: [62, 228] },
+        { name: 'thigh_l', parent: 'hip', from: [130, 215], to: [127, 300] },
+        { name: 'shin_l', parent: 'thigh_l', from: [127, 300], to: [125, 380] },
+        { name: 'thigh_r', parent: 'hip', from: [170, 215], to: [173, 300] },
+        { name: 'shin_r', parent: 'thigh_r', from: [173, 300], to: [175, 380] },
+      ],
+      parts: [
+        { name: 'arm', bones: ['upper_arm', 'forearm'] },
+        { name: 'leg_l', bones: ['thigh_l', 'shin_l'] },
+        { name: 'leg_r', bones: ['thigh_r', 'shin_r'] },
+        { name: 'head', bones: ['head'] },
+        { name: 'body', bones: ['hip', 'spine', 'collar', 'skirt', 'skirt_l', 'skirt_r'] },
+      ],
+    };
+    const { image, segmentation } = readPicture(img, spec);
+    const result = splitArt(image, segmentation, spec);
+    expect(result.report.difference).toBe(0);
+    expect(result.report.warnings).toEqual([]);
+    spec.parts.forEach((p, k) => {
+      let inter = 0;
+      let union = 0;
+      for (let i = 0; i < truth.length; i++) {
+        if (image.data[i * 4 + 3] < 128) continue;
+        const a = truth[i] === k;
+        const b = result.owner[i] === k;
+        if (a && b) inter++;
+        if (a || b) union++;
+      }
+      expect(inter / union, p.name).toBeGreaterThan(0.93);
+    });
+    // Behind the skirt and the collar, the legs and the head are rebuilt.
+    expect(result.report.parts.find((p) => p.name === 'leg_l')!.filled).toBeGreaterThan(300);
+    expect(result.report.parts.find((p) => p.name === 'head')!.filled).toBeGreaterThan(100);
+    // Bones the spec does not have, or a bone in two parts, are reported clearly.
+    expect(() => splitArt(image, segmentation, { ...spec, parts: [{ name: 'arm', bones: ['wing'] }] })).toThrow(/no bone "wing"/);
+    expect(() =>
+      splitArt(image, segmentation, { ...spec, parts: [{ name: 'a', bones: ['head'] }, { name: 'b', bones: ['head'] }] }),
+    ).toThrow(/"head" is in two parts/);
+  });
+
   it('splits the flattened Kit fox close to the artist layers', { timeout: 120_000 }, () => {
     const truth = readPsd(readFileSync(join(root, 'samples/kit/source/kit.psd')));
     const flat = composite(truth.layers, truth.width, truth.height);
