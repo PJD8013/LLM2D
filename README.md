@@ -31,7 +31,7 @@ Stake Engine 슬롯 게임용 2D 뼈대 애니메이션 도구입니다. AI(Clau
 
 | 구성 요소 | 위치 | 내용 |
 |---|---|---|
-| 평면 그림 자동 분리 | [`packages/rig`](packages/rig), [`docs/split.md`](docs/split.md) | 레이어 없는 그림 한 장(PNG/JPEG)을 부위별 레이어 PSD로. 배경 제거, 번호 붙은 색 영역, 외곽선은 앞 부위로, 빛 번짐·그림자는 반투명 레이어로, 가려진 곳 자동 복원(다시 겹치면 원본과 픽셀 단위로 같음) |
+| 평면 그림 자동 분리 | [`packages/rig`](packages/rig), [`docs/split.md`](docs/split.md) | 레이어 없는 그림 한 장(PNG/JPEG)을 부위별 레이어 PSD로. 배경 제거, 번호 붙은 색 영역, 외곽선은 앞 부위로, 빛 번짐·그림자는 반투명 레이어로, 가려진 곳 자동 복원(다시 겹치면 원본과 픽셀 단위로 같음). 외곽선 없이 칠한 그림은 관절 위치(뼈)로 나눔 |
 | 자동 리깅 | [`packages/rig`](packages/rig), [`docs/rigging.md`](docs/rigging.md) | PSD 읽기(레이어 마스크·클리핑 음영·그룹·16비트 반영) → 알파 윤곽으로 메시 생성 → 중심선 따라 체인 뼈 자동 배치 → 자동 가중치. 관절 좌표만 `rig.json`에 적으면 됨 |
 | 구부림 테스트 | [`packages/core/src/bendTest.ts`](packages/core/src/bendTest.ts) | 관절 회전, IK 웅크리기·흔들기, 조준 IK 돌리기로 메시가 접히거나 찢어지는지 자동 검사 |
 | Claude 연결 (MCP) | [`packages/mcp`](packages/mcp), [`docs/mcp.md`](docs/mcp.md) | Claude가 분리·리깅·애니메이션·렌더 확인·내보내기를 직접 하는 도구 18개. `.mcp.json`으로 Claude Code에 바로 연결 |
@@ -138,8 +138,8 @@ Stake 웹 SDK(pixi-svelte)에서는 Spine 컴포넌트와 같은 모양의 `Llm2
   (모션 프리셋으로 같은 동작을 빠르게 다시 만들 수 있습니다).
 - **편집기에서 리깅 수정:** 편집기는 애니메이션만 다룹니다. 뼈 위치·가중치는 `rig.json`(또는 MCP
   `set_rig_spec`)으로 고칩니다.
-- **그림 한 장 분리의 한계:** 외곽선이 뚜렷한 만화풍에 가장 잘 맞고, 가려진 곳은 주변 색으로 추측합니다
-  ([`docs/split.md`](docs/split.md#한계와-요령)).
+- **그림 한 장 분리의 한계:** 외곽선이 뚜렷한 만화풍은 색 영역으로, 칠한 그림은 뼈로 나눕니다. 가려진
+  곳은 주변 색으로 추측합니다(무늬는 다시 그리지 않음, [`docs/split.md`](docs/split.md#한계와-요령)).
 
 ## 설계 메모
 

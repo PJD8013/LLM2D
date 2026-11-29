@@ -16,10 +16,12 @@ The user communicates in Korean; write user-facing docs and replies in Korean.
   slot ids replace spaces and symbols with `_`). `bendTest`/`bendPoses`
   live in core so the viewer can use them. Flat pictures: `segment.ts` (`removeBackground`, `segmentArt`:
   median + Felzenszwalb graph segmentation, outline strokes as label -1, neck splitting, broad soft areas
-  such as glows as regions) and `split.ts` (`splitArt`: parts back to front from region ids/points/polygons/
-  strokes, outlines with caps and fringe to the front part unless it has no outline of its own, hidden areas
-  rebuilt by disk closing + overlap + fully covered holes; restacked layers must equal the input,
-  `report.difference`).
+  such as glows as regions; painted pictures, where strokes cover >40% or are scattered, get no outlines) and
+  `split.ts` (`splitArt`: parts back to front from region ids/points/polygons/strokes and/or `bones`, outlines
+  with caps and fringe to the front part unless it has no outline of its own, hidden areas rebuilt by disk
+  closing + overlap + fully covered holes + bone tubes; restacked layers must equal the input,
+  `report.difference`). `carve.ts` (`carveByBones`): parts grow from their bones (Dijkstra with colour-edge
+  cost, leads by figure thickness, no seeds at joints or under front parts).
 - `packages/motion` — motion presets (`applyPreset`, `describePresets`, `mergeAnimations`); pure TS.
 - `packages/preview` — Node-only renders via Playwright + the viewer: `inspectImage`, `Previewer`
   (`loadFile`, `contactSheet`, `bendSheet`, `frame`); `regionsImage`, `splitSheet`, `decodeImage`
