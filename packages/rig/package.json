@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Automatic rigging for LLM2D: layered art (PSD) to meshes, bones and weights.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "exports": {
     ".": "./src/index.ts"
   },

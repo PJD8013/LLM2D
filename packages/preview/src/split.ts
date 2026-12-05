@@ -1,4 +1,4 @@
-import { createImage, decodePng, encodePng, type RGBAImage, type Segmentation, type SplitResult } from '@llm2d/rig';
+import { composite, createImage, decodePng, encodePng, type RGBAImage, type Segmentation, type SplitResult } from '@llm2d/rig';
 import { getBrowser } from './browser.ts';
 import { gridSvg, overlay } from './inspect.ts';
 
@@ -107,10 +107,59 @@ export interface SplitSheetOptions {
  * Every layer of a split on a checkerboard, back to front, with rebuilt (previously hidden)
  * pixels tinted magenta, plus the restacked result.
  */
+/** Part colours of the split sheet's map (by part index). */
+const PART_COLORS: [number, number, number][] = [
+  [230, 60, 60],
+  [60, 150, 235],
+  [60, 200, 90],
+  [235, 180, 40],
+  [170, 80, 225],
+  [40, 200, 200],
+  [240, 110, 180],
+  [150, 150, 50],
+  [100, 100, 245],
+  [250, 140, 60],
+  [110, 210, 160],
+  [200, 90, 120],
+];
+const partColor = (i: number) => PART_COLORS[i % PART_COLORS.length];
+
 export async function splitSheet(result: SplitResult, options: SplitSheetOptions = {}): Promise<Buffer> {
   const cell = options.cell ?? 220;
-  const { width: w } = result.art;
-  const cells: { title: string; sub: string; png: string; width: number; height: number }[] = [];
+  const { width: w, height: h } = result.art;
+  const cells: { title: string; sub: string; png: string; width: number; height: number; color?: [number, number, number] }[] = [];
+  // First cell: the whole picture tinted by part, to check where the borders went.
+  {
+    const pic = composite(result.art.layers, w, h);
+    let [x0, y0, x1, y1] = [w, h, -1, -1];
+    for (let i = 0; i < w * h; i++) {
+      if (result.owner[i] < 0) continue;
+      const x = i % w;
+      const y = (i - x) / w;
+      x0 = Math.min(x0, x);
+      y0 = Math.min(y0, y);
+      x1 = Math.max(x1, x);
+      y1 = Math.max(y1, y);
+    }
+    if (x1 >= 0) {
+      const map = createImage(x1 - x0 + 1, y1 - y0 + 1);
+      for (let y = y0; y <= y1; y++)
+        for (let x = x0; x <= x1; x++) {
+          const i = y * w + x;
+          const d = ((y - y0) * map.width + x - x0) * 4;
+          const o = result.owner[i];
+          if (o < 0) {
+            map.data.set([58, 58, 64, 255], d);
+            continue;
+          }
+          const g = (pic.data[i * 4] + pic.data[i * 4 + 1] + pic.data[i * 4 + 2]) / 3;
+          const c = partColor(o);
+          map.data.set([c[0] * 0.6 + g * 0.4, c[1] * 0.6 + g * 0.4, c[2] * 0.6 + g * 0.4, 255], d);
+        }
+      const small = downscale(map, Math.min(1, (cell - 16) / Math.max(map.width, map.height)));
+      cells.push({ title: 'parts', sub: 'picture coloured by part', png: encodePng(small).toString('base64'), width: small.width, height: small.height });
+    }
+  }
   result.art.layers.forEach((layer) => {
     const index = result.report.parts.findIndex((p) => p.name === layer.name);
     const fill = result.fills[index];
@@ -143,6 +192,7 @@ export async function splitSheet(result: SplitResult, options: SplitSheetOptions
       png: encodePng(small).toString('base64'),
       width: small.width,
       height: small.height,
+      color: partColor(index),
     });
   });
   const columns = options.columns ?? Math.min(6, cells.length);
@@ -151,7 +201,7 @@ export async function splitSheet(result: SplitResult, options: SplitSheetOptions
     ${cells
       .map(
         (c, i) => `<div style="background:#3a3a40;height:${cell + 34}px;display:flex;flex-direction:column;align-items:center">
-        <div style="padding:4px 0 0">${i + 1}. ${c.title}</div><div style="font-weight:400;font-size:11px;color:#bbb">${c.sub}</div>
+        <div style="padding:4px 0 0">${c.color ? `<span style="display:inline-block;width:10px;height:10px;margin-right:5px;background:rgb(${c.color.join(',')})"></span>${i}. ` : ''}${c.title}</div><div style="font-weight:400;font-size:11px;color:#bbb">${c.sub}</div>
         <div style="flex:1;display:flex;align-items:center"><img src="data:image/png;base64,${c.png}" width="${c.width}" height="${c.height}"/></div></div>`,
       )
       .join('')}

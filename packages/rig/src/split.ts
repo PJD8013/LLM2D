@@ -17,6 +17,7 @@
  *
  * Stacking the layers back gives the input picture exactly (checked: report.difference).
  */
+import { carveByBones, type CarvePart } from './carve.ts';
 import { alphaBounds, closeDisk, createImage, dilateDisk, distanceTransform, erodeDisk, growLabels, trimLayer, type Layer, type RGBAImage } from './image.ts';
 import type { LayeredArt } from './psd.ts';
 import { removeBackground, segmentArt, type Segmentation } from './segment.ts';
@@ -37,15 +38,33 @@ export interface SplitPart {
   strokes?: [number, number][];
   /** Takes every region no other part lists. */
   rest?: boolean;
+  /**
+   * Bones (names from the spec's `bones`) this part grows from: pixels that no region, polygon or
+   * strokes give out go to the part whose bones reach them first, with borders following colour
+   * edges. For painted pictures where parts share a colour (an arm against the body).
+   */
+  bones?: string[];
   /** Rebuild radius under parts in front (px). Default from the spec. 0 turns it off. */
   fill?: number;
   /** How far the part reaches under parts in front along shared edges (px). */
   overlap?: number;
 }
 
+/** A bone in picture pixels, as in rig.json (other fields are ignored). */
+export interface SplitBone {
+  name: string;
+  parent?: string;
+  /** The joint. */
+  from: [number, number];
+  /** The tip (direction and length). Without it the bone is a point. */
+  to?: [number, number];
+}
+
 export interface SplitSpec {
   /** Back to front (like PSD layers bottom to top). */
   parts: SplitPart[];
+  /** The skeleton, for parts that list `bones` (the same bones as the rig spec can be used). */
+  bones?: SplitBone[];
   /** Regions to delete (e.g. background left inside the figure). */
   remove?: RegionRef[];
   /** Default rebuild radius in px. Default: 10% of the figure's size. */
@@ -168,8 +187,10 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
     }
   }
   const rest = spec.parts.findIndex((p) => p.rest);
+  const byBones = spec.parts.some((p) => p.bones?.length);
   const unassigned = seg.regions.filter((r) => regionPart[r.id] < 0 && !removed.has(r.id)).map((r) => r.id);
-  if (unassigned.length) {
+  // With bones, regions nobody lists are carved up by them below.
+  if (unassigned.length && !byBones) {
     if (rest < 0)
       throw new Error(
         `Regions not in any part: ${unassigned.join(', ')}. Add them to parts, list them in "remove", or mark one part with "rest": true.`,
@@ -246,6 +267,9 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
       }
     }
   });
+
+  // Bone segments and thickness per part, for rebuilding what front parts hide along the bones.
+  const tubes = byBones ? carve(img, seg, spec, owner, pending, removed, rest, warnings) : null;
 
   // Outlines go to the part in front: front parts claim stroke pixels within a stroke width,
   // together with the anti-aliased fringe on the stroke's far side (left with a part behind, it
@@ -366,7 +390,21 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
     const o = part.overlap ?? defOverlap;
     const fill = new Uint8Array(n);
     fills.push(fill);
-    const win = pad(finalBoxes[i], Math.max(r, o, 0) + 3, w, h);
+    // A part with bones is rebuilt along them too (a thigh up to the hip under a skirt), so the
+    // window covers its bones.
+    const tube = r > 0 ? (tubes?.[i] ?? []) : [];
+    let box = finalBoxes[i];
+    if (box)
+      for (const t of tube) {
+        const x0 = Math.floor(Math.min(t.a[0], t.b[0]) - t.r);
+        const y0 = Math.floor(Math.min(t.a[1], t.b[1]) - t.r);
+        const x1 = Math.ceil(Math.max(t.a[0], t.b[0]) + t.r);
+        const y1 = Math.ceil(Math.max(t.a[1], t.b[1]) + t.r);
+        const nx = Math.min(box.x, x0);
+        const ny = Math.min(box.y, y0);
+        box = { x: nx, y: ny, w: Math.max(box.x + box.w, x1) - nx, h: Math.max(box.y + box.h, y1) - ny };
+      }
+    const win = pad(box, Math.max(r, o, 0) + 3, w, h);
     if (!win) {
       warnings.push(`part ${part.name} is empty`);
       reports.push({ name: part.name, pixels: 0, filled: 0, box: null, regions: listed[i].sort((a, b) => a - b), auto: auto[i].sort((a, b) => a - b) });
@@ -391,6 +429,18 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
       // Holes that parts in front cover completely (the glow behind a coin, a body behind a
       // shield) are rebuilt whatever their size.
       if (r > 0) fillCoveredHoles(grown, m, win, w, owner, i);
+      // Along the part's bones, as thick as the part: the hidden stretch of a limb.
+      for (const t of tube) {
+        const dx = t.b[0] - t.a[0];
+        const dy = t.b[1] - t.a[1];
+        const l2 = dx * dx + dy * dy;
+        forWin(win, w, (k, g) => {
+          const x = (g % w) + 0.5;
+          const y = Math.floor(g / w) + 0.5;
+          const u = l2 ? Math.max(0, Math.min(1, ((x - t.a[0]) * dx + (y - t.a[1]) * dy) / l2)) : 0;
+          if (Math.hypot(x - t.a[0] - dx * u, y - t.a[1] - dy * u) <= t.r) grown[k] = 1;
+        });
+      }
       forWin(win, w, (k, g) => {
         if (grown[k] && !m[k] && frontAt[g] > i) f[k] = 1;
       });
@@ -450,6 +500,89 @@ export function splitArt(img: RGBAImage, seg: Segmentation, spec: SplitSpec): Sp
 }
 
 /**
+ * Gives the pixels no region, polygon or strokes gave out to the parts by their bones, then any
+ * left over (pieces no bone reaches) to the `rest` part or the nearest part.
+ */
+function carve(
+  img: RGBAImage,
+  seg: Segmentation,
+  spec: SplitSpec,
+  owner: Int16Array,
+  pending: Uint8Array,
+  removed: Set<number>,
+  rest: number,
+  warnings: string[],
+): { a: [number, number]; b: [number, number]; r: number }[][] {
+  const { width: w, height: h, data } = img;
+  const n = w * h;
+  const bones = new Map<string, SplitBone>();
+  for (const b of spec.bones ?? []) {
+    if (bones.has(b.name)) throw new Error(`Bone "${b.name}" is listed twice.`);
+    const pt = (p: unknown) => Array.isArray(p) && p.length === 2 && p.every((v) => typeof v === 'number' && Number.isFinite(v));
+    if (!pt(b.from) || (b.to !== undefined && !pt(b.to))) throw new Error(`Bone "${b.name}": "from" and "to" must be [x, y] picture pixels.`);
+    bones.set(b.name, b);
+  }
+  const partOf = new Map<string, number>();
+  spec.parts.forEach((p, i) => {
+    for (const name of p.bones ?? []) {
+      if (!bones.has(name)) throw new Error(`parts.${p.name}.bones: no bone "${name}" in "bones" (${[...bones.keys()].join(', ') || 'none given'}).`);
+      if (partOf.has(name) && partOf.get(name) !== i) throw new Error(`Bone "${name}" is in two parts (${spec.parts[partOf.get(name)!].name} and ${p.name}).`);
+      partOf.set(name, i);
+    }
+  });
+  const parts: CarvePart[] = spec.parts.map((p) => ({
+    name: p.name,
+    bones: (p.bones ?? []).map((name) => {
+      const b = bones.get(name)!;
+      return { a: b.from, b: b.to ?? b.from };
+    }),
+    joints: [],
+  }));
+  // Joints between parts: where a bone hangs from a bone of another part (through bones that
+  // belong to no part, such as an IK target's parent).
+  for (const b of bones.values()) {
+    const p = partOf.get(b.name);
+    if (p === undefined) continue;
+    const seen = new Set<string>();
+    let up = b.parent;
+    let q: number | undefined;
+    while (up && !seen.has(up)) {
+      seen.add(up);
+      q = partOf.get(up);
+      if (q !== undefined) break;
+      up = bones.get(up)?.parent;
+    }
+    if (q === undefined || q === p) continue;
+    parts[p].joints.push({ at: b.from, other: q });
+    parts[q].joints.push({ at: b.from, other: p });
+  }
+  const free = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!data[i * 4 + 3] || owner[i] >= 0 || pending[i]) continue;
+    const l = seg.labels[i] > 0 ? seg.labels[i] : seg.owner[i];
+    if (l > 0 && removed.has(l)) continue;
+    free[i] = 1;
+  }
+  const result = carveByBones(data, w, h, owner, free, parts, pending);
+  warnings.push(...result.warnings);
+  const tubes = parts.map((p, k) => p.bones.map(({ a, b }) => ({ a, b, r: result.radius[k] })));
+  // Pieces no bone reaches (a loose ornament): the rest part, or the nearest part.
+  const left: number[] = [];
+  for (let i = 0; i < n; i++) if (free[i] && owner[i] < 0) left.push(i);
+  if (!left.length) return tubes;
+  if (rest >= 0) {
+    for (const i of left) owner[i] = rest;
+    return tubes;
+  }
+  // Specks cut off by transparent pixels are reached across them.
+  const seeds = new Int32Array(n).fill(-1);
+  for (let i = 0; i < n; i++) if (owner[i] >= 0) seeds[i] = owner[i];
+  const got = growLabels(seeds, new Uint8Array(n).fill(1), w, h).label;
+  for (const i of left) owner[i] = got[i];
+  return tubes;
+}
+
+/**
  * Paints rebuilt pixels (`f`, window coordinates) with the part's nearest own colours, continuing
  * the outline along the new edge. See-through parts (`opaqueFill` false) keep their sources' alpha.
  */
@@ -503,6 +636,15 @@ function paintFill(
     for (let k = 0; k < n; k++) if (f[k] && src[k] < 0) src[k] = across[k];
   }
 
+  // Colours. Each rebuilt pixel takes the colour area of its nearest source. Areas that look
+  // alike where they meet inside the rebuilt region (one surface cut in two by the part in front,
+  // like a gradient on both sides of an arm) are filled together; different areas keep a sharp
+  // edge between them (flat cartoon colours). Within a surface, the colours of its sources along
+  // the rebuilt region's edge are interpolated smoothly, so gradients continue instead of turning
+  // into flat facets, without drifting towards colours far away.
+  const fillColor = new Float32Array(n * 4);
+  smoothFill(f, src, seeds, data, seg, win, fillColor);
+
   const whole = new Uint8Array(n);
   for (let k = 0; k < n; k++) whole[k] = m[k] || f[k] ? 1 : 0;
   const edge = outline ? distanceTransform(whole, win.w, win.h) : null;
@@ -511,9 +653,9 @@ function paintFill(
     if (!f[k]) continue;
     const s = src[k];
     if (s < 0) continue;
-    let r = data[s * 4];
-    let g = data[s * 4 + 1];
-    let b = data[s * 4 + 2];
+    let r = fillColor[k * 4];
+    let g = fillColor[k * 4 + 1];
+    let b = fillColor[k * 4 + 2];
     if (outline && edge) {
       const cover = Math.max(0, Math.min(1, outline.width + 0.5 - edge[k]));
       r += (outline.color[0] - r) * cover;
@@ -523,9 +665,221 @@ function paintFill(
     d[k * 4] = Math.round(r);
     d[k * 4 + 1] = Math.round(g);
     d[k * 4 + 2] = Math.round(b);
-    // Solid parts are filled opaque; a glow keeps the faintness of its nearest pixel.
-    d[k * 4 + 3] = opaqueFill ? 255 : data[s * 4 + 3];
+    // Solid parts are filled opaque; a glow continues its own faintness.
+    d[k * 4 + 3] = opaqueFill ? 255 : Math.round(fillColor[k * 4 + 3]);
   }
+}
+
+/** Width (px) of the band of sources along a rebuilt region's edge that its colours come from. */
+const FILL_BAND = 10;
+/** Areas whose sources by a rebuilt region differ less than this (RGB distance) are one surface. */
+const SAME_SURFACE = 40;
+
+/** Colours (RGBA, window pixels) for the rebuilt pixels `f`; see paintFill. */
+function smoothFill(f: Uint8Array, src: Int32Array, seeds: Int32Array, data: Uint8Array, seg: Segmentation, win: Win, out: Float32Array) {
+  const n = win.w * win.h;
+  const areaOf = (k: number) => seg.labels[src[k]];
+  // Sources near the rebuilt region and their mean colour per area.
+  const notF = new Uint8Array(n);
+  for (let k = 0; k < n; k++) notF[k] = f[k] ? 0 : 1;
+  const toHole = distanceTransform(notF, win.w, win.h);
+  const band = new Uint8Array(n);
+  const mean = new Map<number, [number, number, number, number]>();
+  for (let k = 0; k < n; k++) {
+    const g = seeds[k];
+    if (g < 0 || toHole[k] > FILL_BAND) continue;
+    band[k] = 1;
+    const area = seg.labels[g];
+    const m = mean.get(area) ?? mean.set(area, [0, 0, 0, 0]).get(area)!;
+    for (let c = 0; c < 3; c++) m[c] += data[g * 4 + c];
+    m[3]++;
+  }
+  // Surfaces: areas meeting inside the rebuilt region with similar colours there.
+  const parent = new Map<number, number>();
+  const find = (a: number): number => {
+    let r = a;
+    while (parent.has(r) && parent.get(r) !== r) r = parent.get(r)!;
+    parent.set(a, r);
+    return r;
+  };
+  const similar = (a: number, b: number) => {
+    const ma = mean.get(a);
+    const mb = mean.get(b);
+    if (!ma || !mb) return false;
+    let d = 0;
+    for (let c = 0; c < 3; c++) d += (ma[c] / ma[3] - mb[c] / mb[3]) ** 2;
+    return Math.sqrt(d) < SAME_SURFACE;
+  };
+  for (let k = 0; k < n; k++) {
+    if (!f[k] || src[k] < 0) continue;
+    const a = areaOf(k);
+    find(a);
+    const x = k % win.w;
+    for (const j of [x + 1 < win.w ? k + 1 : -1, k + win.w < n ? k + win.w : -1]) {
+      if (j < 0 || !f[j] || src[j] < 0) continue;
+      const b = areaOf(j);
+      if (b !== a && find(a) !== find(b) && similar(a, b)) parent.set(find(a), find(b));
+    }
+  }
+  const surfaces = new Map<number, number[]>();
+  for (let k = 0; k < n; k++) {
+    if (!f[k] || src[k] < 0) continue;
+    const root = find(areaOf(k));
+    (surfaces.get(root) ?? surfaces.set(root, []).get(root)!).push(k);
+  }
+  for (const [root, cell] of surfaces) {
+    let x0 = win.w;
+    let y0 = win.h;
+    let x1 = -1;
+    let y1 = -1;
+    for (const k of cell) {
+      const x = k % win.w;
+      const y = (k - x) / win.w;
+      x0 = Math.min(x0, x);
+      x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y);
+      y1 = Math.max(y1, y);
+    }
+    const pad = FILL_BAND + 2;
+    x0 = Math.max(0, x0 - pad);
+    y0 = Math.max(0, y0 - pad);
+    x1 = Math.min(win.w - 1, x1 + pad);
+    y1 = Math.min(win.h - 1, y1 + pad);
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    const vals = new Float32Array(bw * bh * 4);
+    const known = new Uint8Array(bw * bh);
+    let any = false;
+    for (let y = 0; y < bh; y++)
+      for (let x = 0; x < bw; x++) {
+        const k = (y + y0) * win.w + x + x0;
+        if (!band[k] || find(seg.labels[seeds[k]]) !== root) continue;
+        known[y * bw + x] = 1;
+        for (let c = 0; c < 4; c++) vals[(y * bw + x) * 4 + c] = data[seeds[k] * 4 + c];
+        any = true;
+      }
+    if (!any) {
+      // No source of this surface near the region: the nearest source's colour.
+      for (const k of cell) for (let c = 0; c < 4; c++) out[k * 4 + c] = data[src[k] * 4 + c];
+      continue;
+    }
+    const filled = pushPull(vals, known, bw, bh, 4);
+    for (const k of cell) {
+      const x = (k % win.w) - x0;
+      const y = Math.floor(k / win.w) - y0;
+      for (let c = 0; c < 4; c++) out[k * 4 + c] = filled[(y * bw + x) * 4 + c];
+    }
+  }
+}
+
+/**
+ * Smooth scattered-data fill: values known at some pixels are averaged down an image pyramid
+ * (push), then brought back up with bilinear upsampling where nothing was known (pull), relaxing
+ * the unknown pixels at every level towards the average of their neighbours (a few Gauss-Seidel
+ * sweeps of Laplace's equation, coarse to fine), so the fill is close to a membrane stretched over
+ * the known values: gradients continue linearly across holes.
+ */
+export function pushPull(vals: Float32Array, known: Uint8Array, w: number, h: number, ch: number, sweeps = 8): Float32Array {
+  type Level = { w: number; h: number; c: Float32Array; wt: Float32Array };
+  const base: Level = { w, h, c: new Float32Array(w * h * ch), wt: new Float32Array(w * h) };
+  for (let i = 0; i < w * h; i++)
+    if (known[i]) {
+      base.wt[i] = 1;
+      for (let k = 0; k < ch; k++) base.c[i * ch + k] = vals[i * ch + k];
+    }
+  const levels = [base];
+  const acc = new Float64Array(ch);
+  for (let cur = base; cur.w > 1 || cur.h > 1; ) {
+    const nw = Math.ceil(cur.w / 2);
+    const nh = Math.ceil(cur.h / 2);
+    const next: Level = { w: nw, h: nh, c: new Float32Array(nw * nh * ch), wt: new Float32Array(nw * nh) };
+    let full = true;
+    for (let y = 0; y < nh; y++)
+      for (let x = 0; x < nw; x++) {
+        let sum = 0;
+        acc.fill(0);
+        for (let dy = 0; dy < 2; dy++)
+          for (let dx = 0; dx < 2; dx++) {
+            const sx = 2 * x + dx;
+            const sy = 2 * y + dy;
+            if (sx >= cur.w || sy >= cur.h) continue;
+            const i = sy * cur.w + sx;
+            const wt = cur.wt[i];
+            if (!wt) continue;
+            sum += wt;
+            for (let k = 0; k < ch; k++) acc[k] += cur.c[i * ch + k] * wt;
+          }
+        const j = y * nw + x;
+        if (sum > 0) {
+          for (let k = 0; k < ch; k++) next.c[j * ch + k] = acc[k] / sum;
+          next.wt[j] = Math.min(1, sum);
+        } else full = false;
+      }
+    levels.push(next);
+    cur = next;
+    if (full) break;
+  }
+  const relax = (lv: Level, free: number[]) => {
+    const { w: W, h: H, c } = lv;
+    for (let it = 0; it < sweeps; it++)
+      for (let f = 0; f < free.length; f++) {
+        const i = free[f];
+        const x = i % W;
+        const y = (i - x) / W;
+        const l = x > 0 ? i - 1 : -1;
+        const r = x < W - 1 ? i + 1 : -1;
+        const u = y > 0 ? i - W : -1;
+        const d = y < H - 1 ? i + W : -1;
+        const cnt = (l >= 0 ? 1 : 0) + (r >= 0 ? 1 : 0) + (u >= 0 ? 1 : 0) + (d >= 0 ? 1 : 0);
+        for (let k = 0; k < ch; k++) {
+          let sum = 0;
+          if (l >= 0) sum += c[l * ch + k];
+          if (r >= 0) sum += c[r * ch + k];
+          if (u >= 0) sum += c[u * ch + k];
+          if (d >= 0) sum += c[d * ch + k];
+          c[i * ch + k] = sum / cnt;
+        }
+      }
+  };
+  {
+    const top = levels[levels.length - 1];
+    const free: number[] = [];
+    for (let i = 0; i < top.w * top.h; i++) if (top.wt[i] < 1) free.push(i);
+    relax(top, free);
+  }
+  for (let l = levels.length - 2; l >= 0; l--) {
+    const fine = levels[l];
+    const coarse = levels[l + 1];
+    const free: number[] = [];
+    for (let y = 0; y < fine.h; y++) {
+      const fy = Math.min(coarse.h - 1, Math.max(0, (y + 0.5) / 2 - 0.5));
+      const cy0 = Math.floor(fy);
+      const cy1 = Math.min(coarse.h - 1, cy0 + 1);
+      const ty = fy - cy0;
+      for (let x = 0; x < fine.w; x++) {
+        const i = y * fine.w + x;
+        const wt = fine.wt[i];
+        if (wt >= 1) continue;
+        free.push(i);
+        const fx = Math.min(coarse.w - 1, Math.max(0, (x + 0.5) / 2 - 0.5));
+        const cx0 = Math.floor(fx);
+        const cx1 = Math.min(coarse.w - 1, cx0 + 1);
+        const tx = fx - cx0;
+        for (let k = 0; k < ch; k++) {
+          const a = coarse.c[(cy0 * coarse.w + cx0) * ch + k];
+          const b = coarse.c[(cy0 * coarse.w + cx1) * ch + k];
+          const c = coarse.c[(cy1 * coarse.w + cx0) * ch + k];
+          const d = coarse.c[(cy1 * coarse.w + cx1) * ch + k];
+          const up = (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
+          fine.c[i * ch + k] = wt * fine.c[i * ch + k] + (1 - wt) * up;
+        }
+        fine.wt[i] = 1;
+      }
+    }
+    // Pixels the known values do not fully cover settle between their neighbours.
+    relax(fine, free);
+  }
+  return base.c;
 }
 
 /**

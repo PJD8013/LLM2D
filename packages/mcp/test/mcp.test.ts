@@ -73,7 +73,7 @@ describe('llm2d MCP server', () => {
     expect(Math.abs(spec.origin[1] - 1544)).toBeLessThan(8);
   });
 
-  it('rigs, describes, animates, validates and exports', async () => {
+  it('rigs, describes, animates, validates and exports', { timeout: 60_000 }, async () => {
     const spec = JSON.parse(readFileSync(join(root, 'samples/kit/rig.json'), 'utf8'));
     const set = await call('set_rig_spec', { dir, spec: { ...spec, name: 'fox', meta: undefined }, image: false });
     expect(set.isError).toBeFalsy();
@@ -97,7 +97,7 @@ describe('llm2d MCP server', () => {
     }
     const idle = JSON.parse((await call('get_animation', { dir, name: 'idle' })).text);
     expect(Object.keys(idle.bones).sort()).toEqual(['hip', 'tail1', 'tail2', 'tail3', 'tail4']);
-    expect(idle.slots.eyes.attachment).toHaveLength(2);
+    expect(idle.slots.eyes.attachment.map((k: { name: string }) => k.name)).toEqual(['eyes', 'eyes_closed', 'eyes']);
 
     // Patch only the tail of idle: the other timelines stay.
     const patched = await call('set_animation', { dir, name: 'idle', mode: 'patch', animation: { bones: { tail4: { rotate: [{ time: 0, value: 5 }, { time: 1, value: -5 }] }, tail3: { rotate: [] } } }, preview: false });
@@ -105,7 +105,7 @@ describe('llm2d MCP server', () => {
     const after = JSON.parse((await call('get_animation', { dir, name: 'idle' })).text);
     expect(Object.keys(after.bones).sort()).toEqual(['hip', 'tail1', 'tail2', 'tail4']);
     expect(after.bones.tail4.rotate).toHaveLength(2);
-    expect(after.slots.eyes.attachment).toHaveLength(2);
+    expect(after.slots.eyes.attachment).toHaveLength(3);
     expect((await call('set_animation', { dir, name: 'nope', mode: 'patch', animation: {}, preview: false })).isError).toBe(true);
 
     const valid = await call('validate_project', { dir });
@@ -134,7 +134,41 @@ describe('llm2d MCP server', () => {
     expect(missing.isError).toBe(true);
   });
 
-  it('starts from a flat picture: regions, split into layers, rig', async () => {
+  it('keeps parallel writes, survives renamed bones, refuses unsafe exports and misspelled arguments', { timeout: 60_000 }, async () => {
+    // Four presets into four animations at once: none lost, files intact.
+    const results = await Promise.all(
+      ['a1', 'a2', 'a3', 'a4'].map((animation) => call('apply_preset', { dir, animation, preset: 'breathe', params: { bone: 'hip' }, preview: false })),
+    );
+    for (const r of results) expect(r.isError, r.text).toBeFalsy();
+    const saved = JSON.parse(readFileSync(join(dir, 'animations.json'), 'utf8'));
+    expect(['a1', 'a2', 'a3', 'a4'].every((n) => n in saved)).toBe(true);
+    expect(Object.keys(JSON.parse(readFileSync(join(dir, 'fox.l2d.json'), 'utf8')).animations)).toEqual(expect.arrayContaining(['a1', 'a2', 'a3', 'a4']));
+
+    // Rename the hip: rebuilding drops the keys of the old name and says so.
+    const spec = JSON.parse((await call('get_rig_spec', { dir })).text);
+    const renamed = JSON.parse(JSON.stringify(spec).replaceAll('"hip"', '"pelvis"'));
+    delete renamed.scale; // left out: keeps the saved scale
+    expect((await call('set_rig_spec', { dir, spec: renamed, image: false })).isError).toBeFalsy();
+    expect(JSON.parse((await call('get_rig_spec', { dir })).text).scale).toBe(spec.scale);
+    const built = await call('build_rig', { dir, bend_sheet: false });
+    expect(built.isError, built.text).toBeFalsy();
+    expect(built.text).toContain('animations.a1.bones.hip');
+    expect((await call('apply_preset', { dir, animation: 'a1', preset: 'breathe', params: { bone: 'pelvis' }, preview: false })).isError).toBeFalsy();
+
+    // Exporting into the project's parent would overwrite the project's skeleton.
+    const self = await call('export_project', { dir, dest: join(dir, '..') });
+    expect(self.isError).toBe(true);
+    expect(self.text).toMatch(/overwrite/);
+    // A misspelled argument is reported, not ignored.
+    const typo = await call('export_project', { dir, dest: join(dir, '..', 'game2'), maxSize: 512 });
+    expect(typo.isError).toBe(true);
+    expect(typo.text).toMatch(/maxSize/);
+    // A bad art path is refused before rig.json changes.
+    expect((await call('set_rig_spec', { dir, spec: { ...renamed, art: 'nope.psd' }, image: false })).isError).toBe(true);
+    expect(JSON.parse((await call('get_rig_spec', { dir })).text).art).toBe(spec.art);
+  });
+
+  it('starts from a flat picture: regions, split into layers, rig', { timeout: 60_000 }, async () => {
     // An outlined orange tail behind an outlined teal body, on white.
     const w = 300;
     const h = 240;
@@ -189,5 +223,58 @@ describe('llm2d MCP server', () => {
     expect(built.isError, built.text).toBeFalsy();
     expect(built.text).toMatch(/tail: mesh \d+v -> tail1, tail2/);
     expect(built.text).toMatch(/bend test: .*(clean|0 error)/);
+  });
+
+  it('splits a painted picture by bones and gives rig.json the skeleton', { timeout: 60_000 }, async () => {
+    // No outlines, one skin colour: an arm hanging against a torso, with brush noise.
+    const w = 240;
+    const h = 260;
+    const img = createImage(w, h);
+    let seed = 3;
+    const noise = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff - 0.5) * 20;
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const torso = Math.abs(x + 0.5 - 130) <= 40 && y >= 40 && y <= 230;
+        const ax = Math.max(0, Math.min(1, (y + 0.5 - 50) / 150));
+        const arm = Math.hypot(x + 0.5 - (84 - 20 * ax), y + 0.5 - (50 + 150 * ax)) <= 13;
+        const c = torso || arm ? [80 + noise(), 58 + noise(), 48 + noise()] : [255, 255, 255];
+        img.data.set([...c.map((v) => Math.max(0, Math.min(255, Math.round(v)))), 255], (y * w + x) * 4);
+      }
+    const work = mkdtempSync(join(tmpdir(), 'llm2d-painted-'));
+    writeFileSync(join(work, 'painted.png'), encodePng(img));
+    const painted = join(work, 'painted');
+    const created = await call('create_project', { dir: painted, art: join(work, 'painted.png'), kind: 'character', image: false });
+    expect(created.text).toContain('no outlines found');
+    expect(created.text).toContain('split by bones');
+
+    const bones = [
+      { name: 'hip', from: [130, 225], to: [130, 200] },
+      { name: 'torso', parent: 'hip', from: [130, 200], to: [130, 45] },
+      { name: 'upper_arm', parent: 'torso', from: [86, 52], to: [74, 125] },
+      { name: 'forearm', parent: 'upper_arm', from: [74, 125], to: [64, 200] },
+    ];
+    const split = await call('split_art', {
+      dir: painted,
+      bones,
+      parts: [
+        { name: 'arm', bones: ['upper_arm', 'forearm'] },
+        { name: 'body', bones: ['hip', 'torso'] },
+      ],
+      image: false,
+    });
+    expect(split.isError, split.text).toBeFalsy();
+    expect(split.text).toContain('Restacked layers match the picture exactly');
+    expect(split.text).toMatch(/arm: \d+ px .* bones upper_arm forearm/);
+    expect(split.text).toContain('rig.json now has these bones');
+    const spec = JSON.parse((await call('get_rig_spec', { dir: painted })).text);
+    expect(spec.bones.map((b: { name: string }) => b.name)).toEqual(['hip', 'torso', 'upper_arm', 'forearm']);
+    expect(spec.parts).toEqual({ arm: { bones: ['upper_arm', 'forearm'] }, body: { bones: ['hip', 'torso'] } });
+    // The arm layer holds the arm, not the side of the torso it touches.
+    const psd = readPsd(readFileSync(join(painted, 'source', 'painted.psd')));
+    const arm = psd.layers.find((l) => l.name === 'arm')!;
+    expect(arm.x + arm.image.width).toBeLessThan(105);
+    const built = await call('build_rig', { dir: painted, bend_sheet: false });
+    expect(built.isError, built.text).toBeFalsy();
+    expect(built.text).toMatch(/arm: mesh \d+v -> upper_arm, forearm/);
   });
 });

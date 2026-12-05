@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "MCP server that lets Claude rig, animate and preview LLM2D skeletons.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "bin": { "llm2d-mcp": "./src/server.ts" },
   "exports": { ".": "./src/index.ts" },
   "dependencies": {

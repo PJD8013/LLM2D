@@ -19,6 +19,17 @@ export interface WeightOptions {
   smooth?: number;
   /** Max bones per vertex. Default 4. */
   maxInfluences?: number;
+  /**
+   * Whether a point (vertex space) is on the art. With it, a bone takes as seeds only vertices
+   * it can see in a straight line over the art, so it does not pull on art across a gap (two
+   * legs drawn in one layer); the rest it reaches through the mesh.
+   */
+  inside?: (x: number, y: number) => boolean;
+  /**
+   * How far outside the art a vertex can sit (outline vertices do, by the mesh margin). Such a
+   * vertex looks from the nearest point of the art instead.
+   */
+  edge?: number;
 }
 
 /**
@@ -57,15 +68,51 @@ export function computeWeights(
     }
 
   const geo = new Float64Array(n * B);
+  const sight = options.inside;
+  const edge = options.edge ?? 0;
+  const step = Math.max(1e-3, Math.min(spacing / 8, edge > 0 ? edge / 3 : Infinity));
+  // Where each vertex looks from: itself when it is on the art, else the nearest point of the
+  // art (an outline vertex beside a narrow gap must not look from the other side of it).
+  const anchor: Pt[] = points.map(([x, y]) => {
+    if (!sight || sight(x, y)) return [x, y];
+    const ring = Math.max(1e-3, edge / 9);
+    for (let r = ring; r <= edge + 1e-9; r += ring)
+      for (let k = 0; k < 24; k++) {
+        const a = (k / 24) * Math.PI * 2;
+        if (sight(x + Math.cos(a) * r, y + Math.sin(a) * r)) return [x + Math.cos(a) * r, y + Math.sin(a) * r];
+      }
+    return [x, y];
+  });
+  /** Whether the straight line from vertex v to the bone point stays on the art. */
+  const sees = (v: number, px: number, py: number) => {
+    if (!sight) return true;
+    const [vx, vy] = anchor[v];
+    const len = Math.hypot(px - vx, py - vy);
+    for (let d = 0; d < len; d += step) {
+      const f = d / len;
+      if (!sight(vx + (px - vx) * f, vy + (py - vy) * f)) return false;
+    }
+    return true;
+  };
   for (let b = 0; b < B; b++) {
     const s = bones[b];
-    const euclid = points.map(([x, y]) => distToSegment(x, y, s.x1, s.y1, s.x2, s.y2).d);
-    // Seeds: vertices close to the bone in a straight line. Everything else is reached
-    // through the mesh.
+    const near = points.map(([x, y]) => distToSegment(x, y, s.x1, s.y1, s.x2, s.y2));
+    const euclid = near.map((e) => e.d);
+    // Seeds: vertices close to the bone in a straight line over the art. Everything else is
+    // reached through the mesh.
     const minD = Math.min(...euclid);
     const seedR = Math.max(spacing * 1.2, minD + spacing * 0.5);
     const dist = new Float64Array(n).fill(Infinity);
-    for (let v = 0; v < n; v++) if (euclid[v] <= seedR) dist[v] = euclid[v];
+    let seeded = false;
+    for (let v = 0; v < n; v++) {
+      if (euclid[v] > seedR) continue;
+      const t = near[v].t;
+      if (!sees(v, s.x1 + (s.x2 - s.x1) * t, s.y1 + (s.y2 - s.y1) * t)) continue;
+      dist[v] = euclid[v];
+      seeded = true;
+    }
+    // A bone off the art sees nothing: its nearest vertices, then.
+    if (!seeded) for (let v = 0; v < n; v++) if (euclid[v] <= minD + spacing * 0.5) dist[v] = euclid[v];
     dijkstra(dist, adj);
     for (let v = 0; v < n; v++) geo[v * B + b] = Number.isFinite(dist[v]) ? dist[v] : euclid[v] * 4;
   }

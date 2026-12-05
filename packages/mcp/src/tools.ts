@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { CURVE_NAMES, Skeleton, SkeletonData, bendTest, validate, type L2DAnimation, type L2DFile } from '@llm2d/core';
@@ -18,6 +19,7 @@ export const INSTRUCTIONS = `LLM2D rigs and animates 2D art for slot games (char
 Workflow
 1. create_project(dir, art = a layered PSD). Look at the inspect image: layer boxes over the art and a pixel grid labelled in art pixels.
    Only a flat picture (PNG/JPEG/WebP)? create_project returns it cut into numbered colour regions. Call split_art with the body parts back to front, each listing its region numbers (outlines and small details inside a part go with it automatically). Check the layer sheet: magenta marks areas rebuilt behind front parts. Then continue with step 2 on the layered result.
+   A painted picture (no outlines, parts of one colour touching, like an arm against the body)? Give split_art "bones" (joints in art pixels, read off the grid, the same as for rig.json) and each part its bones; add a bone through wide areas such as a skirt, cape or collar, and pin clear colour areas with regions if needed. Check the part map, fix, split again; rig.json gets the bones.
 2. set_rig_spec: place bones by joint in art pixels ("from" = pivot, "to" = tip). Use "chains" for tails, hair, scarves, ears (only the root point is needed; bones follow the middle of the shape). In "parts", give each layer the bones that move it: one bone = rigid, several = a bending mesh with automatic weights. The reply overlays your bones on the art; check every pivot sits on the joint before building.
 3. build_rig: read the bend test. Fix errors (move joints, add a bone, lower "spacing" or raise "softness" for that part) before animating.
 4. describe_skeleton: bone names, setup angles, slots and attachments.
@@ -31,7 +33,8 @@ Conventions
 - Bone keys are relative to the setup pose: rotate and translate are added, scale multiplies. Slot color/alpha keys are absolute.
 - A key's "curve" shapes the motion to the next key: "linear", "stepped", easings.net names such as "easeOutBack", or [x1, y1, x2, y2].
 - Loops must end where they start. Symbols usually need "idle", "land" and "win"; characters "idle" plus actions.
-- IK legs: when the hip moves up, move the foot target bones up with the same timing, or the legs come apart.`;
+- IK legs: when the hip moves up, move the foot target bones up with the same timing, or the legs come apart.
+- A shine or light streak that crosses a symbol: give its layer "clip": "<symbol layer>" in parts (it is drawn only inside the symbol) and animate it with the shine_sweep preset.`;
 
 const pt = z.tuple([z.number(), z.number()]);
 
@@ -71,12 +74,16 @@ const specSchema = z.object({
         bones: z.array(z.string()).optional().describe('Bend with these bones (weighted mesh).'),
         slot: z.string().optional().describe("Put this layer in another layer's slot as alternate art (e.g. eyes_closed -> eyes)."),
         mesh: z.boolean().optional().describe('Force a mesh (true) or a plain quad (false).'),
-        spacing: z.number().positive().optional().describe('Mesh vertex spacing in art pixels (smaller = smoother bends).'),
+        spacing: z.number().min(2).optional().describe('Mesh vertex spacing in art pixels (smaller = smoother bends).'),
         softness: z.number().positive().optional().describe('How far joints blend, in art pixels (bigger = softer).'),
         smooth: z.number().int().min(0).max(10).optional(),
         blend: z.enum(['normal', 'add', 'multiply', 'screen']).optional(),
         alpha: z.number().min(0).max(1).optional().describe('Opacity at setup pose. Use 0 for glows/flashes/sparkles that animations fade in.'),
         skip: z.boolean().optional().describe('Leave the layer out.'),
+        clip: z
+          .string()
+          .optional()
+          .describe('Draw this layer only inside the outline of that layer, e.g. a shine sweeping across a coin: "clip": "coin". Animate the shine bone across with the shine_sweep preset.'),
       }),
     )
     .optional()
@@ -93,8 +100,15 @@ const specSchema = z.object({
     )
     .optional(),
   mesh: z
-    .object({ spacing: z.number().optional(), tolerance: z.number().optional(), margin: z.number().optional(), softness: z.number().optional(), smooth: z.number().optional() })
-    .optional(),
+    .object({
+      spacing: z.number().min(2).optional(),
+      tolerance: z.number().min(0).max(20).optional(),
+      margin: z.number().int().min(0).max(32).optional(),
+      softness: z.number().positive().optional(),
+      smooth: z.number().int().min(0).max(10).optional(),
+    })
+    .optional()
+    .describe('Defaults for every mesh (same fields as in parts).'),
   meta: z.record(z.string(), z.unknown()).optional(),
 });
 
@@ -138,7 +152,8 @@ export function createServer() {
       {
         title: config.title,
         description: config.description,
-        inputSchema: config.input,
+        // Strict: a misspelled argument is an error naming it, not silently ignored.
+        inputSchema: z.object(config.input).strict(),
         annotations: { readOnlyHint: !!config.readOnly, destructiveHint: !!config.destructive, openWorldHint: false },
       },
       (async (args: any): Promise<Result> => {
@@ -168,14 +183,15 @@ export function createServer() {
     `${seg.outline ? `, outlines about ${seg.outline.width.toFixed(1)} px (they go to the part in front)` : ', no outlines found'}.\n` +
     `Regions (id, mean colour, size, a point inside, neighbours):\n${regionTable(seg)}`;
 
-  const splitText = (r: SplitReport) =>
+  const splitText = (r: SplitReport, bonesOf: Record<string, string[] | undefined> = {}) =>
     `Rebuild radius ${r.fill} px, overlap ${r.overlap} px. Restacked layers ${r.difference === 0 ? 'match the picture exactly' : `differ from the picture by up to ${r.difference}`}.\n` +
     `Layers (back to front):\n` +
     r.parts
       .map(
         (p) =>
           `  ${p.name}: ${p.pixels} px${p.filled ? ` + ${p.filled} rebuilt` : ''}${p.box ? ` at x=${p.box.x} y=${p.box.y} ${p.box.width}x${p.box.height}` : ''}` +
-          ` regions ${p.regions.join(' ') || '-'}${p.auto.length ? ` (+ joined ${p.auto.join(' ')})` : ''}`,
+          (p.regions.length || !bonesOf[p.name]?.length ? ` regions ${p.regions.join(' ') || '-'}${p.auto.length ? ` (+ joined ${p.auto.join(' ')})` : ''}` : '') +
+          (bonesOf[p.name]?.length ? ` bones ${bonesOf[p.name]!.join(' ')}` : ''),
       )
       .join('\n') +
     (r.removed.length ? `\nRemoved regions: ${r.removed.join(' ')}` : '') +
@@ -220,7 +236,10 @@ export function createServer() {
           text(
             `${head}\n${regionsText(picture.segmentation, picture.background.note)}\n\n` +
               'Next: split_art with the parts back to front (like PSD layers bottom to top), each listing region ids from the image. ' +
-              'Small details inside a part (buttons, highlights, stripes) join it automatically. If regions run across two parts, call segment_art with a higher detail, or cut with a polygon.',
+              'Small details inside a part (buttons, highlights, stripes) join it automatically. If regions run across two parts, call segment_art with a higher detail, or cut with a polygon.' +
+              (picture.segmentation.outline
+                ? ''
+                : ' No outlines: if parts of one colour touch (a painted arm against the body), split by bones instead: read the joints off the grid, pass them as split_art "bones" and give each part its bones (regions can still pin clear areas such as cloth).'),
           ),
         ];
         if (a.image) out.push(image(await exclusive(() => regionsImage(picture.image, picture.segmentation))));
@@ -263,9 +282,10 @@ export function createServer() {
       title: 'Split flat picture into layers',
       description:
         'Turns the flat picture into layered art, one layer per part, and writes it as the project PSD (then set_rig_spec / build_rig work as for any PSD). ' +
-        'List parts back to front. Each part takes regions (ids from create_project / segment_art, or [x, y] points inside them), and/or a polygon (everything inside it), and/or strokes (a polygon around a feature drawn on a surface, e.g. a mouth: takes everything inside except the surrounding colour). ' +
-        'Outlines between parts go to the front one. Where a part is covered by parts in front of it, it is rebuilt underneath (shape closed, own colours, outline continued), so it can move. ' +
-        'Returns a sheet of the layers (magenta = rebuilt pixels) and the inspect image for placing bones.',
+        'List parts back to front. Each part takes regions (ids from create_project / segment_art, or [x, y] points inside them), and/or a polygon (everything inside it), and/or strokes (a polygon around a feature drawn on a surface, e.g. a mouth: takes everything inside except the surrounding colour), and/or bones. ' +
+        'Painted pictures (no outlines; an arm the same colour as the body it touches): give "bones" (joints in art pixels, as in rig.json) and list each part\'s bones; pixels that no region or polygon gives out go to the part whose bones reach them first, with borders following colour edges. ' +
+        'Outlines between parts go to the front one. Where a part is covered by parts in front of it, it is rebuilt underneath (shape closed, own colours, outline continued; along its bones up to its joints), so it can move. ' +
+        'Returns a sheet (first a map of the picture coloured by part, then the layers; magenta = rebuilt pixels) and the inspect image for placing bones.',
       input: {
         dir: dirArg,
         parts: z
@@ -276,6 +296,10 @@ export function createServer() {
               polygon: z.array(pt).optional().describe('Everything inside this polygon (art pixels) goes to the part.'),
               strokes: z.array(pt).optional().describe('Everything inside this polygon except the colour around it (mouths, eyebrows, whiskers).'),
               rest: z.boolean().optional().describe('Takes every region no other part lists.'),
+              bones: z
+                .array(z.string())
+                .optional()
+                .describe('Bones (names from "bones") this part grows from. A wide area such as a skirt, cape or collar needs a bone through it, or the bones of parts behind take it.'),
               fill: z.number().min(0).optional().describe('Rebuild radius under front parts (px). Default 10% of the figure.'),
               overlap: z.number().min(0).optional().describe('How far the part reaches under front parts at shared edges (px).'),
             }),
@@ -283,6 +307,17 @@ export function createServer() {
           .min(1)
           .describe('Back to front.'),
         remove: z.array(regionRef).optional().describe('Regions to delete (e.g. leftover background inside the figure).'),
+        bones: z
+          .array(
+            z.object({
+              name: z.string(),
+              parent: z.string().optional(),
+              from: pt.describe('Joint (art pixels).'),
+              to: pt.optional().describe('Tip (art pixels).'),
+            }),
+          )
+          .optional()
+          .describe('Skeleton for parts that list bones, in art pixels: the same bones as rig.json. Default: the bones already in rig.json.'),
         fill: z.number().min(0).optional().describe('Default rebuild radius (px).'),
         overlap: z.number().min(0).optional().describe('Default overlap (px).'),
         outline: z.boolean().optional().describe('Continue outlines along rebuilt edges. Default: when the art has outlines.'),
@@ -291,15 +326,29 @@ export function createServer() {
     },
     async (a) => {
       const project = new Project(a.dir);
+      const byBones = a.parts.some((p) => p.bones?.length);
+      const rig = await project.requireSpec();
+      const bones = a.bones ?? (byBones ? rig.bones : undefined);
       const result = await exclusive(() =>
-        project.split(decodeImage, { parts: a.parts, remove: a.remove, fill: a.fill, overlap: a.overlap, outline: a.outline }),
+        project.split(decodeImage, { parts: a.parts, remove: a.remove, fill: a.fill, overlap: a.overlap, outline: a.outline, ...(bones?.length ? { bones } : {}) }),
       );
+      // A rig.json without bones takes the split's skeleton, with each part on its bones.
+      let wroteRig = '';
+      if (byBones && bones?.length && !rig.bones.length) {
+        const parts: Record<string, { bone?: string; bones?: string[] }> = { ...(rig.parts ?? {}) };
+        for (const p of a.parts) if (p.bones?.length && !parts[p.name]) parts[p.name] = p.bones.length === 1 ? { bone: p.bones[0] } : { bones: p.bones };
+        await project.writeSpec({ ...rig, bones: bones.map((b) => ({ ...b })), parts });
+        wroteRig = ' rig.json now has these bones, with each part on its bones (helper bones that only steer the split, e.g. along a skirt, can be dropped from a part if the bend test complains).';
+      }
       const spec = await project.requireSpec();
       const out: Content[] = [
         text(
-          `Wrote ${result.psd} (${result.art.layers.length} layers) and split.json.\n${splitText(result.report)}\n\n` +
-            'Check the sheet: each layer should hold one part; magenta areas are guesses for what front parts hide. ' +
-            'Fix wrong groupings by moving region ids or adding polygons, then split_art again. Next: set_rig_spec (layer names are the part names).',
+          `Wrote ${result.psd} (${result.art.layers.length} layers) and split.json.${wroteRig}\n${splitText(result.report, Object.fromEntries(a.parts.map((p) => [p.name, p.bones])))}\n\n` +
+            'Check the sheet: the map shows which part each pixel went to; each layer should hold one part; magenta areas are guesses for what front parts hide. ' +
+            (byBones
+              ? 'Fix a wrong border by moving a joint, adding a bone through an area that went to the wrong part, pinning an area with regions or a polygon, or reordering parts (front parts keep what they cover), then split_art again. '
+              : 'Fix wrong groupings by moving region ids or adding polygons, then split_art again. ') +
+            (wroteRig ? 'Next: build_rig.' : 'Next: set_rig_spec (layer names are the part names).'),
         ),
       ];
       if (a.image) {
@@ -344,8 +393,13 @@ export function createServer() {
     async (a) => {
       const project = new Project(a.dir);
       const old = await project.readSpec();
-      const spec: ProjectSpec = { ...a.spec, art: a.spec.art ?? old?.art } as ProjectSpec;
+      // Settings left out keep their saved values (create_project chose art and scale).
+      const spec: ProjectSpec = { ...a.spec, art: a.spec.art ?? old?.art, scale: a.spec.scale ?? old?.scale } as ProjectSpec;
+      if (spec.scale === undefined) delete spec.scale;
       if (!spec.art) throw new Error('spec.art is missing; give the PSD path relative to the project folder.');
+      const artPath = resolve(project.dir, spec.art);
+      if (!(await project.exists(artPath)) && !(await project.readSplit()))
+        throw new Error(`spec.art: no file at ${artPath}. Give the PSD path relative to the project folder (rig.json was not changed).`);
       await project.writeSpec(spec);
       const art = await project.readArt();
       const layers = new Set(art.layers.map((l) => l.name));
@@ -383,7 +437,7 @@ export function createServer() {
     },
     async (a) => {
       const project = new Project(a.dir);
-      const { result, bend, path } = await project.build();
+      const { result, bend, path, removed, replaced } = await project.build();
       const parts = result.report.parts
         .map((p) => `  ${p.layer}: ${p.kind}${p.kind === 'mesh' ? ` ${p.vertices}v` : ''} -> ${p.bones.join(', ')}${p.auto ? ' (auto)' : ''}${p.slot !== p.layer ? ` [slot ${p.slot}]` : ''}`)
         .join('\n');
@@ -394,6 +448,10 @@ export function createServer() {
         text(
           `Built ${path}: ${result.file.bones.length} bones, ${result.file.slots.length} slots, ${Object.keys(result.file.animations).length} animations.\n${parts}\n${chains}\n` +
             (result.report.warnings.length ? `Warnings:\n  ${result.report.warnings.join('\n  ')}\n` : '') +
+            (removed.length
+              ? `Removed from animations.json (their bone, slot, IK or attachment is gone from the rig; key them again on the new names):\n  ${removed.join('\n  ')}\n`
+              : '') +
+            (replaced.length ? `Deleted the skeleton built under an earlier name: ${replaced.join(', ')}\n` : '') +
             `${bend.summary}\n${bend.issues.map((i) => `  ${i.severity}: ${i.message}`).join('\n')}`,
         ),
       ];
@@ -458,7 +516,9 @@ export function createServer() {
       }
       lines.push('Slots (draw order, back to front):');
       for (const s of data.slots) {
-        const atts = data.attachments[s.index].map((m) => `${m.name}${m.kind === 'mesh' ? ' (mesh)' : ''}`);
+        const atts = data.attachments[s.index].map(
+          (m) => `${m.name}${m.kind === 'mesh' ? ' (mesh)' : m.kind === 'clipping' ? ` (clipping: slots after it up to ${data.slots[m.clipEnd]?.name} are drawn only inside it)` : ''}`,
+        );
         lines.push(`  ${s.name} on ${data.bones[s.bone].name}: ${atts.join(', ')}; shows ${s.attachment >= 0 ? data.attachments[s.index][s.attachment].name : 'nothing'}${s.blend !== 'normal' ? `; blend ${s.blend}` : ''}`);
       }
       if (data.ik.length) {
@@ -504,10 +564,11 @@ export function createServer() {
       const project = new Project(a.dir);
       const data = SkeletonData.fromJSON(await project.readSkeleton());
       const keys = applyPreset(data, a.preset, a.params);
-      const animations = await project.readAnimations();
-      const before = animations[a.animation];
-      animations[a.animation] = a.mode === 'merge' && before ? mergeAnimations(before, keys) : keys;
-      const result = await project.writeAnimations(animations);
+      let before: L2DAnimation | undefined;
+      const { result } = await project.updateAnimations((animations) => {
+        before = animations[a.animation];
+        animations[a.animation] = a.mode === 'merge' && before ? mergeAnimations(before, keys) : keys;
+      });
       if (!result.ok) throw new Error(`Result is invalid:\n${result.errors.map((e) => `  ${e.path}: ${e.message}`).join('\n')}`);
       const preset = findPreset(a.preset);
       const out: Content[] = [
@@ -540,10 +601,10 @@ export function createServer() {
     },
     async (a) => {
       const project = new Project(a.dir);
-      const animations = await project.readAnimations();
-      if (a.mode === 'patch' && !animations[a.name]) throw new Error(`No animation "${a.name}" to patch. Use mode "replace" to create it.`);
-      animations[a.name] = a.mode === 'patch' ? patchAnimation(animations[a.name], a.animation as L2DAnimation) : (a.animation as L2DAnimation);
-      const result = await project.writeAnimations(animations);
+      const { result } = await project.updateAnimations((animations) => {
+        if (a.mode === 'patch' && !animations[a.name]) throw new Error(`No animation "${a.name}" to patch. Use mode "replace" to create it.`);
+        animations[a.name] = a.mode === 'patch' ? patchAnimation(animations[a.name], a.animation as L2DAnimation) : (a.animation as L2DAnimation);
+      });
       if (!result.ok) throw new Error(`Not saved. Fix these:\n${result.errors.map((e) => `  ${e.path}: ${e.message}`).join('\n')}`);
       const warn = result.warnings.filter((w) => w.path.startsWith(`animations.${a.name}`));
       const out: Content[] = [text(`Saved "${a.name}".${warn.length ? ` Warnings: ${warn.map((w) => `${w.path}: ${w.message}`).join('; ')}` : ''}`)];
@@ -568,10 +629,11 @@ export function createServer() {
     { title: 'Delete animation', description: 'Removes one animation from animations.json and the built skeleton.', input: { dir: dirArg, name: z.string() }, destructive: true },
     async (a) => {
       const project = new Project(a.dir);
-      const animations = await project.readAnimations();
-      if (!animations[a.name]) throw new Error(`No animation "${a.name}".`);
-      delete animations[a.name];
-      await project.writeAnimations(animations);
+      const { result, animations } = await project.updateAnimations((animations) => {
+        if (!animations[a.name]) throw new Error(`No animation "${a.name}". Animations: ${Object.keys(animations).join(', ') || '(none)'}`);
+        delete animations[a.name];
+      });
+      if (!result.ok) throw new Error(`Not deleted: the remaining animations do not validate:\n${result.errors.map((e) => `  ${e.path}: ${e.message}`).join('\n')}`);
       return [text(`Deleted "${a.name}". Remaining: ${Object.keys(animations).join(', ') || '(none)'}`)];
     },
   );

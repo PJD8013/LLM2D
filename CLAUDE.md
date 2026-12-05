@@ -8,15 +8,20 @@ The user communicates in Korean; write user-facing docs and replies in Korean.
 - `packages/core` — format types, validator, compiled `SkeletonData`, `Skeleton` (world transforms,
   IK, skinning), `AnimationState` (tracks, mixing, queue, events; listeners run after the state change,
   like spine's event queue). No DOM, runs in Node.
-- `packages/pixi` — `Llm2dActor` (PixiJS 8 `Mesh` per slot, CPU skinning) and `loadLlm2d`.
-- `packages/rig` — Node-only auto-rigging: `readPsd`, contour + constrained Delaunay `buildMesh`,
-  medial-axis `chainJoints`, geodesic `computeWeights`, `buildRig(art, spec)`. `bendTest`/`bendPoses`
+- `packages/pixi` — `Llm2dActor` (PixiJS 8 `Mesh` per slot, CPU skinning; clipping ranges as containers with a
+  Graphics mask) and `loadLlm2d`.
+- `packages/rig` — Node-only auto-rigging: `readPsd`, contour + constrained Delaunay `buildMesh` (one outline
+  per piece), medial-axis `chainJoints` (piece under `start`), geodesic `computeWeights` (bones seed only
+  vertices they see over the art), `buildRig(art, spec)` (spec keys are layer names as shown, any script;
+  slot ids replace spaces and symbols with `_`). `bendTest`/`bendPoses`
   live in core so the viewer can use them. Flat pictures: `segment.ts` (`removeBackground`, `segmentArt`:
   median + Felzenszwalb graph segmentation, outline strokes as label -1, neck splitting, broad soft areas
-  such as glows as regions) and `split.ts` (`splitArt`: parts back to front from region ids/points/polygons/
-  strokes, outlines with caps and fringe to the front part unless it has no outline of its own, hidden areas
-  rebuilt by disk closing + overlap + fully covered holes; restacked layers must equal the input,
-  `report.difference`).
+  such as glows as regions; painted pictures, where strokes cover >40% or are scattered, get no outlines) and
+  `split.ts` (`splitArt`: parts back to front from region ids/points/polygons/strokes and/or `bones`, outlines
+  with caps and fringe to the front part unless it has no outline of its own, hidden areas rebuilt by disk
+  closing + overlap + fully covered holes + bone tubes; restacked layers must equal the input,
+  `report.difference`). `carve.ts` (`carveByBones`): parts grow from their bones (Dijkstra with colour-edge
+  cost, leads by figure thickness, no seeds at joints or under front parts).
 - `packages/motion` — motion presets (`applyPreset`, `describePresets`, `mergeAnimations`); pure TS.
 - `packages/preview` — Node-only renders via Playwright + the viewer: `inspectImage`, `Previewer`
   (`loadFile`, `contactSheet`, `bendSheet`, `frame`); `regionsImage`, `splitSheet`, `decodeImage`
@@ -56,6 +61,8 @@ The user communicates in Korean; write user-facing docs and replies in Korean.
 - `docs/format.md` (format spec), `docs/rigging.md` (rigging guide), `docs/split.md` (flat picture
   split), `docs/editor.md` (timeline editor), `docs/mcp.md` (Claude/MCP guide), `docs/stake.md` (Stake
   integration), all Korean. Keep format.md in sync with `packages/core/src/format.ts`.
+- `README.md` (English, the GitHub front page) and `README.ko.md` (Korean) say the same thing; update both.
+  `CONTRIBUTING.md` (English) covers setup and checks. MIT license (`LICENSE`, `"license": "MIT"` in each package.json).
 
 ## Conventions
 
