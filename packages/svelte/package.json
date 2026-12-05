@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Svelte 5 components for LLM2D skeletons in pixi-svelte (Stake Engine web SDK).",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "svelte": "./dist/index.js",
   "exports": {
     ".": {

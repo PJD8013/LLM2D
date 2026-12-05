@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Headless previews for LLM2D: art inspection images and viewer renders via Playwright.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
     "@llm2d/core": "workspace:*",

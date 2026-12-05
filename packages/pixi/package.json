@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "PixiJS 8 runtime for LLM2D skeletons.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "exports": {
     ".": "./src/index.ts"
   },

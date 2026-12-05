@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "LLM2D skeletal animation format, validator and engine-agnostic runtime math.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "exports": {
     ".": "./src/index.ts"
   },

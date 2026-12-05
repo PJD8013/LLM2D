@@ -61,6 +61,8 @@ The user communicates in Korean; write user-facing docs and replies in Korean.
 - `docs/format.md` (format spec), `docs/rigging.md` (rigging guide), `docs/split.md` (flat picture
   split), `docs/editor.md` (timeline editor), `docs/mcp.md` (Claude/MCP guide), `docs/stake.md` (Stake
   integration), all Korean. Keep format.md in sync with `packages/core/src/format.ts`.
+- `README.md` (English, the GitHub front page) and `README.ko.md` (Korean) say the same thing; update both.
+  `CONTRIBUTING.md` (English) covers setup and checks. MIT license (`LICENSE`, `"license": "MIT"` in each package.json).
 
 ## Conventions
 
